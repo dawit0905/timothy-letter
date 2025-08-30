@@ -1,13 +1,13 @@
 <!--
   src/routes/+page.svelte
 
-  Firestore의 onSnapshot을 사용하여 편지함을 실시간으로 업데이트하는 버전입니다.
-  편지함에 '좋아요' 기능과 애니메이션을 추가했습니다.
+  안정성을 위해 onSnapshot 실시간 기능을 제거한 버전입니다.
+  '편지함 보기'를 누를 때마다 데이터를 새로 불러옵니다.
 -->
 <script>
-    import { onMount, onDestroy } from 'svelte';
+    import { onMount } from 'svelte';
     import { initializeApp } from 'firebase/app';
-    import { getFirestore, collection, getDocs, addDoc, serverTimestamp, query, orderBy, onSnapshot, doc, updateDoc, increment } from 'firebase/firestore';
+    import { getFirestore, collection, getDocs, addDoc, serverTimestamp, query, orderBy, doc, updateDoc, increment } from 'firebase/firestore';
 
     // --- Firebase 설정 (환경 변수 사용) ---
     const firebaseConfig = {
@@ -32,7 +32,7 @@
     let letters = [];
 
     let isLoadingSoldiers = true;
-    let isLoadingLetters = true;
+    let isLoadingLetters = false; // 초기 로딩 상태 변경
 
     let selectedSoldierForWrite = null;
     let selectedSoldierForMailbox = null;
@@ -41,49 +41,44 @@
     let notification = '';
     let currentLetterIndex = 0;
 
-    let unsubscribeLetters = null;
-    let likedLetterId = null; // 좋아요 애니메이션을 위한 상태 변수
+    let likedLetterId = null;
 
     // --- 데이터 로직 ---
-    onMount(() => {
-        const fetchSoldiers = async () => {
-            try {
-                const querySnapshot = await getDocs(collection(db, "soldiers"));
-                soldiers = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-            } catch (error) {
-                console.error("장병 목록 로딩 오류:", error);
-                showNotification("장병 목록을 불러오는데 실패했습니다.");
-            } finally {
-                isLoadingSoldiers = false;
-            }
-        };
+    onMount(async () => {
+        // 앱 시작 시 장병 목록은 한 번만 불러옵니다.
+        try {
+            const querySnapshot = await getDocs(collection(db, "soldiers"));
+            soldiers = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        } catch (error) {
+            console.error("장병 목록 로딩 오류:", error);
+            showNotification("장병 목록을 불러오는데 실패했습니다.");
+        } finally {
+            isLoadingSoldiers = false;
+        }
+    });
 
-        const q = query(collection(db, "letters"), orderBy("createdAt", "desc"));
-        unsubscribeLetters = onSnapshot(q, (querySnapshot) => {
+    // 편지 목록을 불러오는 함수 (일회성 호출)
+    async function fetchLetters() {
+        isLoadingLetters = true;
+        try {
+            const q = query(collection(db, "letters"), orderBy("createdAt", "desc"));
+            const querySnapshot = await getDocs(q);
             letters = querySnapshot.docs.map(doc => {
                 const data = doc.data();
                 return {
                     id: doc.id,
                     ...data,
-                    likes: data.likes || 0, // 좋아요 필드가 없을 경우 기본값 0
+                    likes: data.likes || 0,
                     createdAt: data.createdAt ? data.createdAt.toDate() : new Date()
                 };
             });
+        } catch (error) {
+            console.error("편지 목록 로딩 오류:", error);
+            showNotification("편지 목록을 불러오는데 실패했습니다.");
+        } finally {
             isLoadingLetters = false;
-        }, (error) => {
-            console.error("편지 실시간 로딩 오류:", error);
-            showNotification("편지를 실시간으로 불러오는데 실패했습니다.");
-            isLoadingLetters = false;
-        });
-
-        fetchSoldiers();
-    });
-
-    onDestroy(() => {
-        if (unsubscribeLetters) {
-            unsubscribeLetters();
         }
-    });
+    }
 
     async function handleSubmit() {
         if (!author.trim() || !message.trim()) {
@@ -95,7 +90,7 @@
                 to: selectedSoldierForWrite.name,
                 from: author,
                 message: message,
-                likes: 0, // 좋아요 필드 초기화
+                likes: 0,
                 createdAt: serverTimestamp()
             });
             showNotification(`${selectedSoldierForWrite.name}님에게 편지를 성공적으로 보냈습니다!`, 'success');
@@ -108,16 +103,29 @@
 
     // 좋아요 처리 함수
     async function handleLike(letterId) {
-        const letterRef = doc(db, "letters", letterId);
-
-        // 애니메이션 트리거
+        // 1. 내 화면에서 즉시 숫자를 올리고 애니메이션 실행
+        const letterIndex = letters.findIndex(l => l.id === letterId);
+        if (letterIndex !== -1) {
+            letters[letterIndex].likes++;
+            letters = letters; // Svelte의 반응성을 위해 배열 재할당
+        }
         likedLetterId = letterId;
         setTimeout(() => { likedLetterId = null; }, 600);
 
-        // Firestore 데이터 업데이트
-        await updateDoc(letterRef, {
-            likes: increment(1)
-        });
+        // 2. 백그라운드에서 Firestore 데이터 업데이트
+        const letterRef = doc(db, "letters", letterId);
+        try {
+            await updateDoc(letterRef, {
+                likes: increment(1)
+            });
+        } catch (error) {
+            console.error("좋아요 업데이트 오류:", error);
+            // 만약 실패하면 화면에 올렸던 숫자를 다시 내림
+            if (letterIndex !== -1) {
+                letters[letterIndex].likes--;
+                letters = letters;
+            }
+        }
     }
 
     // --- UI 로직 ---
@@ -144,8 +152,12 @@
         selectedSoldierForMailbox = null;
     }
 
-    function changeView(view) {
+    async function changeView(view) {
         activeView = view;
+        // '편지함 보기' 탭을 누를 때마다 편지 목록을 새로고침합니다.
+        if (view === 'mailbox') {
+            await fetchLetters();
+        }
     }
 
     function showNotification(msg, type = 'error') {
@@ -155,13 +167,11 @@
 
     function formatDate(date) {
         if (!(date instanceof Date)) return '';
-
         const year = date.getFullYear();
         const month = date.getMonth() + 1;
         const day = date.getDate();
         const hours = date.getHours();
         const minutes = date.getMinutes().toString().padStart(2, '0');
-
         return `${year}년 ${month}월 ${day}일 ${hours}시 ${minutes}분`;
     }
 
@@ -324,13 +334,11 @@
     .letter-page { background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 2rem; width: 100%; display: flex; flex-direction: column; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
     .letter-message { flex-grow: 1; font-family: 'Nanum Pen Script', cursive; font-size: 1.8rem; line-height: 1.6; color: #334155; margin: 0 0 1.5rem; white-space: pre-wrap; min-height: 150px; }
 
-    /* --- 푸터 디자인 수정 --- */
     .letter-footer { display: flex; justify-content: space-between; align-items: flex-end; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 1rem; }
     .letter-info { display: flex; flex-direction: column; align-items: flex-start; }
     .letter-author { font-weight: 700; font-size: 1.1rem; color: #334155; margin-bottom: 0.25rem; }
     .letter-date { font-size: 0.9rem; }
 
-    /* --- 좋아요 기능 스타일 --- */
     .like-section { display: flex; align-items: center; gap: 0.5rem; }
     .like-button { background: none; border: none; padding: 0.5rem; cursor: pointer; font-size: 1.5rem; transform-origin: center; }
     .like-button.animate { animation: pop 0.6s cubic-bezier(.18,.89,.32,1.28); }
@@ -352,37 +360,17 @@
     .notification.success { background-color: #4ade80; }
     @keyframes slideIn { from { opacity: 0; transform: translate(-50%, 20px); } to { opacity: 1; transform: translate(-50%, 0); } }
 
-    /* --- 모바일 반응형 스타일 --- */
     @media (max-width: 640px) {
-        .title {
-            font-size: 1.5rem;
-        }
-        .title.small {
-            font-size: 1.25rem;
-        }
-        .page-container {
-            padding: 1.5rem;
-        }
-        .recipient {
-            font-size: 1.8rem;
-        }
-        .message-input, .author-input {
-            font-size: 1.6rem;
-        }
-        .letter-message {
-            font-size: 1.6rem;
-        }
-        .letter-author {
-            font-size: 1rem;
-        }
-        .like-button {
-            font-size: 1.25rem;
-        }
-        .like-count {
-            font-size: 1rem;
-        }
-        .main-nav button {
-            font-size: 0.9rem;
-        }
+        .title { font-size: 1.5rem; }
+        .title.small { font-size: 1.25rem; }
+        .page-container { padding: 1.5rem; }
+        .recipient { font-size: 1.8rem; }
+        .message-input, .author-input { font-size: 1.6rem; }
+        .letter-message { font-size: 1.6rem; }
+        .letter-author { font-size: 1rem; }
+        .like-button { font-size: 1.25rem; }
+        .like-count { font-size: 1rem; }
+        .main-nav button { font-size: 0.9rem; }
     }
 </style>
+
